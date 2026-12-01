@@ -1,8 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { get, head } from '@vercel/blob';
-import { handleUpload } from '@vercel/blob/client';
+import { get } from '@vercel/blob';
 import { adminAllowed, playerAllowed, sameOrigin } from '../../../lib/auth';
 import { cloud, folder, readState, screens, updateState } from '../../../lib/store';
 import { maxSize, mediaTypes } from '../../../lib/media';
@@ -16,41 +15,28 @@ export async function POST(req) {
     const admin = sameOrigin(req) && await adminAllowed();
     const type = req.headers.get('content-type') || '';
     if (cloud && type.includes('application/json')) {
+      if (!admin) return json({ error: 'Geen toegang.' }, 403);
       const body = await req.json();
+      if (body.type === 'blob.generate-client-token' || body.type === 'blob.upload-completed') {
+        return json({ error: 'Herlaad het dashboard om Cloudflare R2 te gebruiken.' }, 409);
+      }
+      if (!r2) return json({ error: 'Cloudflare R2 is niet ingesteld voor deze omgeving.' }, 503);
       if (body.action === 'prepare') {
-        if (!admin) return json({ error: 'Geen toegang.' }, 403);
         if (!mediaTypes.includes(body.type) || !Number.isSafeInteger(body.size) || body.size < 1 || body.size > maxSize) {
           return json({ error: 'Kies een ondersteund bestand van maximaal 64 MB.' }, 400);
         }
         const id = randomUUID();
-        return json({ id, url: r2 ? await uploadUrl(id, body.type, body.size) : null });
+        return json({ id, url: await uploadUrl(id, body.type, body.size) });
       }
-      if (body.type === 'blob.generate-client-token' || body.type === 'blob.upload-completed') {
-        if (r2) return json({ error: 'Herlaad het dashboard om te uploaden.' }, 409);
-        if (body.type === 'blob.generate-client-token' && !admin) return json({ error: 'Geen toegang.' }, 403);
-        return json(await handleUpload({
-          body, request: req,
-          onBeforeGenerateToken: async path => {
-            if (!admin || !/^media\/[0-9a-f-]{36}$/.test(path)) throw new Error('Ongeldig bestandspad.');
-            return { allowedContentTypes: mediaTypes, maximumSizeInBytes: maxSize, addRandomSuffix: false, allowOverwrite: false };
-          },
-          onUploadCompleted: async () => {}
-        }));
-      }
-      if (!admin) return json({ error: 'Geen toegang.' }, 403);
       if (!/^[0-9a-f-]{36}$/.test(body.id)) return json({ error: 'Ongeldig bestand.' }, 400);
-      let blob;
-      if (r2) {
-        const object = await readObject(body.id, 'HEAD');
-        if (!object.ok) return json({ error: 'Het geüploade bestand kon niet worden gecontroleerd.' }, object.status === 404 ? 404 : 502);
-        blob = { contentType: object.headers.get('content-type'), size: Number(object.headers.get('content-length')) };
-      } else {
-        blob = await head('media/' + body.id);
-      }
-      if (!mediaTypes.includes(blob.contentType) || !Number.isSafeInteger(blob.size) || blob.size < 1 || blob.size > maxSize) return json({ error: 'Ongeldig bestand.' }, 400);
+      const object = await readObject(body.id, 'HEAD');
+      if (!object.ok) return json({ error: 'Het geüploade bestand kon niet worden gecontroleerd.' }, object.status === 404 ? 404 : 502);
+      const contentType = object.headers.get('content-type');
+      const size = Number(object.headers.get('content-length'));
+      if (!mediaTypes.includes(contentType) || !Number.isSafeInteger(size) || size < 1 || size > maxSize) return json({ error: 'Ongeldig bestand.' }, 400);
       await updateState(data => {
         if (!data.media.some(item => item.id === body.id)) data.media.push({
-          id: body.id, type: blob.contentType, size: blob.size, name: String(body.name || 'Media').slice(0, 140)
+          id: body.id, type: contentType, size, name: String(body.name || 'Media').slice(0, 140)
         });
       });
       return json({ ok: true });

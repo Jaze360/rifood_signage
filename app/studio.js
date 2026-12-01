@@ -1,7 +1,6 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { upload } from '@vercel/blob/client';
 import { fitMenuBoard } from '../public/menu-board-fit';
 
 const sections = ['Schermen', 'Voorbeelden', 'Media', 'Menukaarten', 'Playlists'];
@@ -70,16 +69,12 @@ export default function Studio() {
       if (file.size > 64 * 1024 * 1024) throw new Error('Kies een bestand van maximaal 64 MB.');
       if (data.cloud) {
         const { id, url } = await post('/api/upload', { action: 'prepare', type: file.type, size: file.size });
-        if (url) {
-          const uploaded = await fetch(url, {
-            method: 'PUT',
-            headers: { 'Content-Type': file.type, 'If-None-Match': '*' },
-            body: file
-          });
-          if (!uploaded.ok) throw new Error(`Upload mislukt (HTTP ${uploaded.status}).`);
-        } else {
-          await upload('media/' + id, file, { access: 'private', handleUploadUrl: '/api/upload', multipart: file.size > 8 * 1024 * 1024 });
-        }
+        const uploaded = await fetch(url, {
+          method: 'PUT',
+          headers: { 'Content-Type': file.type, 'If-None-Match': '*' },
+          body: file
+        }).catch(() => { throw new Error('De upload naar Cloudflare R2 is onderbroken. Probeer opnieuw.'); });
+        if (!uploaded.ok) throw new Error(`Upload naar Cloudflare R2 mislukt (HTTP ${uploaded.status}).`);
         await post('/api/upload', { id, name: file.name });
       } else await request('/api/upload', { method: 'POST', body });
       form.reset();
