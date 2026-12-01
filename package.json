@@ -9,6 +9,7 @@
   },
   "dependencies": {
     "@vercel/blob": "^2.9.0",
+    "aws4fetch": "^1.0.20",
     "jose": "^6.2.18",
     "next": "^16.4.6",
     "pg": "^8.23.1",

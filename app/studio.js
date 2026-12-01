@@ -69,8 +69,17 @@ export default function Studio() {
     void act(async () => {
       if (file.size > 64 * 1024 * 1024) throw new Error('Kies een bestand van maximaal 64 MB.');
       if (data.cloud) {
-        const id = crypto.randomUUID();
-        await upload('media/' + id, file, { access: 'private', handleUploadUrl: '/api/upload', multipart: file.size > 8 * 1024 * 1024 });
+        const { id, url } = await post('/api/upload', { action: 'prepare', type: file.type, size: file.size });
+        if (url) {
+          const uploaded = await fetch(url, {
+            method: 'PUT',
+            headers: { 'Content-Type': file.type, 'If-None-Match': '*' },
+            body: file
+          });
+          if (!uploaded.ok) throw new Error(`Upload mislukt (HTTP ${uploaded.status}).`);
+        } else {
+          await upload('media/' + id, file, { access: 'private', handleUploadUrl: '/api/upload', multipart: file.size > 8 * 1024 * 1024 });
+        }
         await post('/api/upload', { id, name: file.name });
       } else await request('/api/upload', { method: 'POST', body });
       form.reset();
