@@ -6,6 +6,7 @@ import { adminAllowed, playerAllowed, sameOrigin } from '../../../lib/auth';
 import { cloud, folder, readState, screens, updateState } from '../../../lib/store';
 import { maxSize, mediaTypes } from '../../../lib/media';
 import { r2, readObject, uploadUrl } from '../../../lib/r2';
+import { effectiveRelease, replaceMedia } from '../../../lib/publications';
 
 export const dynamic = 'force-dynamic';
 const json = (data, status = 200) => Response.json(data, { status });
@@ -35,7 +36,8 @@ export async function POST(req) {
       const size = Number(object.headers.get('content-length'));
       if (!mediaTypes.includes(contentType) || !Number.isSafeInteger(size) || size < 1 || size > maxSize) return json({ error: 'Ongeldig bestand.' }, 400);
       await updateState(data => {
-        if (!data.media.some(item => item.id === body.id)) data.media.push({
+        if (body.replaceId) replaceMedia(data, body.replaceId, { id: body.id, type: contentType, size });
+        else if (!data.media.some(item => item.id === body.id || item.objectId === body.id)) data.media.push({
           id: body.id, type: contentType, size, name: String(body.name || 'Media').slice(0, 140)
         });
       });
@@ -43,16 +45,21 @@ export async function POST(req) {
     }
     if (!admin || cloud) return json({ error: 'Geen toegang.' }, 403);
     if (Number(req.headers.get('content-length')) > maxSize + 8192) return json({ error: 'Bestand is te groot.' }, 413);
-    const file = (await req.formData()).get('file');
+    const form = await req.formData();
+    const file = form.get('file');
     if (!(file instanceof File) || !mediaTypes.includes(file.type) || !file.size || file.size > maxSize) {
       return json({ error: 'Kies een ondersteund bestand van maximaal 64 MB.' }, 400);
     }
     const id = randomUUID();
     await mkdir(join(folder, 'media'), { recursive: true });
     await writeFile(join(folder, 'media', id), Buffer.from(await file.arrayBuffer()));
-    await updateState(data => data.media.push({ id, name: file.name.slice(0, 140), type: file.type, size: file.size }));
+    await updateState(data => {
+      if (form.get('replaceId')) replaceMedia(data, form.get('replaceId'), { id, type: file.type, size: file.size });
+      else data.media.push({ id, name: file.name.slice(0, 140), type: file.type, size: file.size });
+    });
     return json({ ok: true });
   } catch (error) {
+    if (error instanceof RangeError) return json({ error: error.message }, 400);
     console.error(error);
     return json({ error: 'Upload mislukt.' }, 500);
   }
@@ -67,12 +74,15 @@ export async function GET(req) {
   if (!admin && !(screens.includes(screen) && playerAllowed(req, screen))) return json({ error: 'Geen toegang.' }, 403);
   const state = await readState();
   const media = state.media.find(item => item.id === id);
-  if (!media || (!admin && !state.releases[screen]?.items.some(item => item.id === id))) return json({ error: 'Bestand niet gevonden.' }, 404);
+  const revision = searchParams.get('revision');
+  if (!media || (revision && revision !== media.objectId) ||
+      (!admin && !effectiveRelease(state, screen)?.items.some(item => item.id === id))) return json({ error: 'Bestand niet gevonden.' }, 404);
+  const objectId = media.objectId || id;
   const headers = { 'Content-Type': media.type, 'Content-Length': String(media.size), 'Cache-Control': 'private, no-store' };
-  if (!cloud) return new Response(await readFile(join(folder, 'media', id)), { headers });
+  if (!cloud) return new Response(await readFile(join(folder, 'media', objectId)), { headers });
   try {
     if (r2) {
-      const object = await readObject(id, 'GET', req.headers.get('range'));
+      const object = await readObject(objectId, 'GET', req.headers.get('range'));
       if (object.ok || object.status === 416) {
         const responseHeaders = new Headers({ 'Cache-Control': headers['Cache-Control'], 'Content-Type': media.type });
         for (const name of ['accept-ranges', 'content-length', 'content-range']) {
@@ -83,6 +93,7 @@ export async function GET(req) {
       }
       if (object.status !== 404) return json({ error: 'Mediaopslag tijdelijk niet bereikbaar.' }, 502);
     }
+    if (media.objectId) return json({ error: 'Bestand niet gevonden.' }, 404);
     const result = await get('media/' + id, { access: 'private' });
     return result?.statusCode === 200 ? new Response(result.stream, { headers }) : json({ error: 'Bestand niet gevonden.' }, 404);
   } catch (error) {

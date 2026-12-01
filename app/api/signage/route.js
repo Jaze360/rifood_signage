@@ -2,20 +2,16 @@ import { NextResponse } from 'next/server';
 import { randomUUID } from 'node:crypto';
 import { adminAllowed, adminToken, configured, cookieName, equals, playerAllowed, sameOrigin, screenKey } from '../../../lib/auth';
 import { cloud, readState, screens, updateState } from '../../../lib/store';
+import { activeSchedule, defaultGroups, effectiveRelease, makeRelease, publicationItems, scheduleWindows } from '../../../lib/publications';
 
 export const dynamic = 'force-dynamic';
 const json = (data, status = 200) => NextResponse.json(data, { status, headers: { 'Cache-Control': 'no-store' } });
 const clean = (value, size = 100) => typeof value === 'string' ? value.trim().slice(0, size) : '';
 const invalid = message => { throw new RangeError(message); };
 
-function publicationItems(data, playlist) {
-  return playlist.items.map(({ id, seconds }) => {
-    const media = data.media.find(item => item.id === id);
-    if (media) return { id, type: media.type, seconds };
-    const menu = data.menus.find(item => item.id === id);
-    if (!menu) invalid('Een item bestaat niet meer.');
-    return { ...menu, type: 'menu', seconds };
-  });
+function selectedScreens(values) {
+  if (!Array.isArray(values) || !values.length || values.some(id => !screens.includes(id))) invalid('Kies minstens één geldig scherm.');
+  return [...new Set(values)];
 }
 
 function needsPublication(data, playlist, release) {
@@ -34,12 +30,7 @@ function publish(data, id) {
   if (!screens.includes(id)) invalid('Onbekend scherm.');
   const playlist = data.playlists.find(item => item.id === data.assignments[id]);
   if (!playlist) invalid('Wijs eerst een playlist toe.');
-  const items = publicationItems(data, playlist);
-  const mediaIds = new Set(items.filter(item => item.type !== 'menu').map(item => item.id));
-  if (data.media.filter(item => mediaIds.has(item.id)).reduce((sum, item) => sum + item.size, 0) > 160 * 1024 * 1024) {
-    invalid('De media van één publicatie mogen samen maximaal 160 MB groot zijn.');
-  }
-  data.releases[id] = { version: randomUUID(), time: Date.now(), name: playlist.name, items };
+  data.releases[id] = makeRelease(data, playlist);
 }
 
 export async function GET(req) {
@@ -49,23 +40,29 @@ export async function GET(req) {
     if (!screens.includes(id) || !playerAllowed(req, id)) return json({ error: 'Ongeldige schermkoppeling.' }, 403);
     const state = await readState();
     return json({
-      ...(state.releases[id] || { items: [], version: null }),
+      ...(effectiveRelease(state, id) || { items: [], version: null }),
       orientation: state.orientations?.[id] || 'auto',
       refreshId: state.refresh?.id || null,
       refreshAgeMs: state.refresh ? Math.max(0, Date.now() - state.refresh.time) : null
     });
   }
   if (!(await adminAllowed())) return json({ error: 'Log in om verder te gaan.' }, 401);
-  const { releases, ...state } = await readState();
+  const state = await readState();
+  const { releases, schedules = [], ...dashboard } = state;
+  const now = new Date();
 
 
   const devices = screens.map(id => ({
     id, url: '/scherm/' + id + '#k=' + screenKey(id),
-    release: releases[id],
+    release: effectiveRelease(state, id, now),
+    defaultRelease: releases[id]?.name,
+    scheduleId: activeSchedule(state, id, now)?.id,
     orientation: state.orientations?.[id] || 'auto',
     unpublished: needsPublication(state, state.playlists.find(item => item.id === state.assignments[id]), releases[id])
   }));
-  return json({ ...state, devices, cloud });
+  return json({ ...dashboard, groups: [...defaultGroups, ...(state.groups || [])],
+    schedules: schedules.map(({ release, ...rule }) => ({ ...rule, playlistName: release.name })),
+    devices, cloud });
 }
 
 export async function POST(req) {
@@ -87,8 +84,12 @@ export async function POST(req) {
     if (body.action === 'heartbeat') {
       if (!screens.includes(body.id) || !playerAllowed(req, body.id)) return json({ error: 'Ongeldige schermkoppeling.' }, 403);
       await updateState(data => {
+        const previous = data.status[body.id];
+        const issue = clean(body.issue, 140);
         data.status[body.id] = {
-          time: Date.now(), version: clean(body.version), issue: clean(body.issue, 140),
+          time: Date.now(), version: clean(body.version), issue,
+          itemId: clean(body.itemId),
+          lastError: issue ? { message: issue, time: Date.now() } : previous?.lastError,
           refreshId: clean(body.refreshId),
           itemIndex: Number.isInteger(body.itemIndex) && body.itemIndex >= 0 && body.itemIndex < 30 ? body.itemIndex : null
         };
@@ -107,6 +108,58 @@ export async function POST(req) {
         case 'refresh-all':
           data.refresh = { id: randomUUID(), time: Date.now() };
           return { refresh: data.refresh };
+        case 'group': {
+          const name = clean(body.name);
+          if (!name) invalid('Geef de schermgroep een naam.');
+          const members = selectedScreens(body.screens);
+          data.groups ??= [];
+          const existing = data.groups.find(group => group.id === body.id);
+          if (body.id && !existing) invalid('Schermgroep niet gevonden.');
+          if (existing) Object.assign(existing, { name, screens: members });
+          else data.groups.push({ id: randomUUID(), name, screens: members });
+          break;
+        }
+        case 'delete-group':
+          data.groups = (data.groups ?? []).filter(group => group.id !== body.id);
+          break;
+        case 'publish-group': {
+          const group = [...defaultGroups, ...(data.groups ?? [])].find(entry => entry.id === body.id);
+          const playlist = data.playlists.find(entry => entry.id === body.playlist);
+          if (!group || !playlist) invalid('Kies een schermgroep en een playlist.');
+          const release = makeRelease(data, playlist);
+          for (const id of group.screens) {
+            data.assignments[id] = playlist.id;
+            data.releases[id] = release;
+          }
+          break;
+        }
+        case 'schedule': {
+          const playlist = data.playlists.find(entry => entry.id === body.playlist);
+          const validTime = value => typeof value === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value);
+          const { start, end } = body;
+          if (!playlist || !validTime(start) || !validTime(end) || start === end ||
+              !Array.isArray(body.days) || !body.days.length || body.days.some(day => !Number.isInteger(day) || day < 0 || day > 6)) {
+            invalid('Kies een playlist, dagen en twee verschillende tijdstippen.');
+          }
+          data.schedules ??= [];
+          if (body.id && !data.schedules.some(rule => rule.id === body.id)) invalid('Schema niet gevonden.');
+          const rule = { id: body.id || randomUUID(), playlist: playlist.id, screens: selectedScreens(body.screens),
+            days: [...new Set(body.days)].sort(), start, end };
+          const windows = scheduleWindows(rule);
+          for (const other of data.schedules) {
+            if (other.id === rule.id || !other.screens.some(id => rule.screens.includes(id))) continue;
+            if (scheduleWindows(other).some(([day, from, to]) =>
+              windows.some(([d, start, end]) => day === d && start < to && from < end))) {
+              invalid('Dit schema overlapt met een bestaand schema op hetzelfde scherm.');
+            }
+          }
+          rule.release = makeRelease(data, playlist);
+          data.schedules = [...data.schedules.filter(entry => entry.id !== rule.id), rule];
+          break;
+        }
+        case 'delete-schedule':
+          data.schedules = (data.schedules ?? []).filter(rule => rule.id !== body.id);
+          break;
         case 'menu': {
           const name = clean(body.name);
           const rows = Array.isArray(body.rows) ? body.rows.slice(0, 12).map(row => ({

@@ -61,7 +61,7 @@ textarea {
   .app > aside nav {
     grid-area: nav;
     display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 2px;
   }
 
@@ -229,4 +229,47 @@ textarea {
   .refresh-panel button {
     width: 100%;
   }
+}
+
+.planning-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+  align-items: start;
+  gap: 16px;
+}
+
+.planning-grid details {
+  margin-top: 20px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.planning-grid summary {
+  cursor: pointer;
+}
+
+.planning-checks {
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 8px 0;
+  margin: 8px 0;
+  border: 0;
+}
+
+.planning-checks legend {
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.planning-checks label {
+  display: inline-flex;
+  align-items: center;
+  margin: 0;
+}
+
+.planning-checks input {
+  width: auto;
+  accent-color: #a7efc5;
 }

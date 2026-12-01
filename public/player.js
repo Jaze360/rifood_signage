@@ -8,7 +8,7 @@ const auth = { Authorization: 'Bearer ' + key };
 const namespace = 'signage-content-' + id + '-' + key;
 const manifest = '/player-cache/' + id + '/manifest';
 const refreshStorageKey = 'signage-refresh-' + id;
-const mediaUrl = item => '/api/upload?id=' + item.id + '&screen=' + id;
+const mediaUrl = item => '/api/upload?id=' + item.id + '&screen=' + id + (item.revision ? '&revision=' + item.revision : '');
 let active;
 let items = [];
 let index = 0;
@@ -18,6 +18,7 @@ let revision = 0;
 let issue = '';
 let syncIssue = '';
 let visibleIndex = null;
+let reportPlayback = () => {};
 let stopFitting = () => {};
 
 function show(element) {
@@ -84,7 +85,8 @@ async function render(cache) {
     if (frame !== revision || failed) return;
     failed = true;
     visibleIndex = null;
-    issue = 'Een mediabestand kan niet worden afgespeeld.';
+    issue = item.name ? 'Kan niet afspelen: ' + item.name : 'Een mediabestand kan niet worden afgespeeld.';
+    reportPlayback();
     message(issue);
     clearTimeout(timer);
     timer = setTimeout(next, 2500);
@@ -93,6 +95,7 @@ async function render(cache) {
     if (frame !== revision || failed) return;
     visibleIndex = index;
     issue = '';
+    reportPlayback();
     clearTimeout(timer);
     if (!item.type.startsWith('video/')) timer = setTimeout(next, item.seconds * 1000);
   };
@@ -172,15 +175,24 @@ async function start() {
   if (saved) activate(await saved.json(), cache);
   else message('Wachten op een gepubliceerde playlist…');
 
+  let reporting = false;
   async function heartbeat() {
+    if (reporting) return;
+    reporting = true;
     try {
       await fetch(api, {
         method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'heartbeat', id, version: active?.version, itemIndex: visibleIndex, issue: issue || syncIssue, refreshId: completedRefresh }),
+        body: JSON.stringify({ action: 'heartbeat', id, version: active?.version, itemIndex: visibleIndex,
+          itemId: visibleIndex === null ? undefined : items[visibleIndex]?.id, issue: issue || syncIssue, refreshId: completedRefresh }),
         signal: AbortSignal.timeout(10000)
       });
-    } catch {}
+    } catch {} finally { reporting = false; }
   }
+  let reportTimer;
+  reportPlayback = () => {
+    clearTimeout(reportTimer);
+    reportTimer = setTimeout(heartbeat, 500);
+  };
 
   async function sync() {
     try {
@@ -204,14 +216,15 @@ async function start() {
           await cache.put(manifest, new Response(JSON.stringify(active)));
         }
       }
-      if (release.version && active?.version !== release.version) {
+      if ((release.version || active?.version) && active?.version !== release.version) {
         const files = new Map(release.items.filter(item => item.type !== 'menu').map(item => [mediaUrl(item), item.type]));
         for (const [url, type] of files) {
           const cached = await cache.match(url);
           if (cached?.headers.get('content-type') === type) continue;
           const file = await fetch(url, { headers: auth, cache: 'no-store', signal: AbortSignal.timeout(120000) });
           if (!file.ok || file.headers.get('content-type') !== type) {
-            throw new Error('Een nieuw mediabestand kon niet worden opgehaald (HTTP ' + file.status + ').');
+            const item = release.items.find(entry => mediaUrl(entry) === url);
+            throw new Error((item?.name || 'Mediabestand') + ' kon niet worden opgehaald (HTTP ' + file.status + ').');
           }
           await cache.put(url, file);
         }

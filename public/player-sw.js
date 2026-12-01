@@ -1,4 +1,4 @@
-const cacheName = 'signage-shell-v15';
+const cacheName = 'signage-shell-v16';
 const shell = ['/player.html', '/player.css', '/player.js', '/menu-board.css', '/menu-board-fit.js', '/rifood-mark.png', '/rifood-pattern.png'];
 
 self.addEventListener('install', event => {
@@ -21,4 +21,3 @@ self.addEventListener('fetch', event => {
     (await caches.open(cacheName)).match(path)
   ));
 });
-

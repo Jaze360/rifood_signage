@@ -2,8 +2,9 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { fitMenuBoard } from '../public/menu-board-fit';
+import ScreenPlanning from './screen-planning';
 
-const sections = ['Schermen', 'Voorbeelden', 'Media', 'Menukaarten', 'Playlists'];
+const sections = ['Schermen', 'Voorbeelden', 'Media', 'Menukaarten', 'Playlists', 'Planning'];
 const blankMenu = () => ({ name: '', rows: [{ name: '', price: '' }] });
 const blankPlaylist = () => ({ name: '', items: [] });
 const date = time => new Intl.DateTimeFormat('nl-BE', { dateStyle: 'short', timeStyle: 'short', timeZone: 'Europe/Brussels' }).format(time);
@@ -28,6 +29,7 @@ export default function Studio() {
   const [menu, setMenu] = useState(blankMenu);
   const [playlist, setPlaylist] = useState(blankPlaylist);
   const [selected, setSelected] = useState('');
+  const [replacement, setReplacement] = useState('');
 
   async function refresh() {
     const res = await fetch(api, { cache: 'no-store' });
@@ -65,6 +67,7 @@ export default function Studio() {
     const form = event.currentTarget;
     const body = new FormData(form);
     const file = body.get('file');
+    const replaceId = body.get('replaceId') || undefined;
     void act(async () => {
       if (file.size > 64 * 1024 * 1024) throw new Error('Kies een bestand van maximaal 64 MB.');
       if (data.cloud) {
@@ -75,10 +78,11 @@ export default function Studio() {
           body: file
         }).catch(() => { throw new Error('De upload naar Cloudflare R2 is onderbroken. Probeer opnieuw.'); });
         if (!uploaded.ok) throw new Error(`Upload naar Cloudflare R2 mislukt (HTTP ${uploaded.status}).`);
-        await post('/api/upload', { id, name: file.name });
+        await post('/api/upload', { id, name: file.name, replaceId });
       } else await request('/api/upload', { method: 'POST', body });
       form.reset();
-    }, 'Media toegevoegd.');
+      setReplacement('');
+    }, replaceId ? 'Bestand vervangen in alle publicaties en playlists.' : 'Media toegevoegd.');
   }
 
   if (!data) return <main className="gate">
@@ -107,7 +111,7 @@ export default function Studio() {
           setSection(name);
           window.scrollTo(0, 0);
         }}>
-          <span aria-hidden="true">{['▣', '▥', '▧', '≡', '▷'][index]}</span>{name}
+          <span aria-hidden="true">{['▣', '▥', '▧', '≡', '▷', '◷'][index]}</span>{name}
         </button>)}
       </nav>
       <button className="signout" disabled={busy} onClick={() => void act(() => post(api, { action: 'logout' }), '')}>Uitloggen</button>
@@ -126,6 +130,7 @@ export default function Studio() {
       {section === 'Schermen' && <div className="screen-grid">{data.devices.map(device => {
         const status = data.status[device.id];
         const online = status && Date.now() - status.time < 125000;
+        const playing = currentItem(device, status);
         return <article className="screen" key={device.id}>
           <div className="screen-head"><span className="display-icon">▣</span><span className={online ? 'pill online' : 'pill'}>{online ? 'Online' : status ? 'Geen signaal' : 'Nog niet verbonden'}</span></div>
           <h2>{device.id}</h2><p className="muted">{device.id.startsWith('pi') ? 'Raspberry Pi 4' : 'Dell Wyse 5070'} · 1920 × 1080</p>
@@ -141,26 +146,39 @@ export default function Studio() {
             const value = event.target.value;
             void act(() => post(api, { action: 'assign', id: device.id, playlist: value }), 'Playlist toegewezen.');
           }}><option value="" disabled>Kies een playlist</option>{data.playlists.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
-          <dl><dt>Gepubliceerd</dt><dd>{device.release ? device.release.name + ' · ' + date(device.release.time) : 'Nog niets gepubliceerd'}</dd>
+          <dl><dt>Standaardpublicatie</dt><dd>{device.defaultRelease || 'Nog niets gepubliceerd'}</dd>
+          {device.scheduleId && <><dt>Actief schema</dt><dd>{device.release.name}</dd></>}
           {device.unpublished && <><dt>Playlist</dt><dd className="pending">Opgeslagen wijzigingen wachten op publicatie</dd></>}
           <dt>Laatste signaal</dt><dd>{status ? date(status.time) : '—'}</dd>
           {data.refresh && <><dt>Herlaadopdracht</dt><dd>{status?.refreshId === data.refresh.id ? 'Bevestigd' : 'Wacht op bevestiging'}</dd></>}
           {online && device.release && <><dt>Speler</dt><dd>{status.version === device.release.version ? 'Publicatie geladen' : 'Publicatie wordt nog opgehaald'}</dd></>}
-          {status?.issue && <><dt>Melding</dt><dd>{status.issue}</dd></>}</dl>
+          {playing && <><dt>Speelt nu</dt><dd>{playing.name || data.media.find(item => item.id === playing.id)?.name}</dd></>}
+          {status?.issue && <><dt>Melding</dt><dd>{status.issue}</dd></>}
+          {!status?.issue && status?.lastError && <><dt>Laatste afspeelfout</dt><dd>{status.lastError.message} · {date(status.lastError.time)}</dd></>}</dl>
           <div className="actions"><button disabled={busy || !data.assignments[device.id]} onClick={() => void act(() => post(api, { action: 'publish', id: device.id }), 'Gepubliceerd op ' + device.id + '.')}>Publiceren</button>
           <a className="secondary" href={device.url} target="_blank" rel="noreferrer">Open speler ↗</a>
           <button className="secondary" disabled={busy} onClick={() => void act(() => navigator.clipboard.writeText(location.origin + device.url), 'Schermlink gekopieerd.')}>Kopieer link</button></div>
         </article>;
       })}</div>}
 
+      {section === 'Planning' && <ScreenPlanning data={data} busy={busy} save={(payload, message, done) => act(async () => {
+        await post(api, payload);
+        done?.();
+      }, message)} />}
+
       {section === 'Voorbeelden' && <div className="preview-grid">
         {data.devices.map(device => <ScreenPreview key={device.id} device={device} status={data.status[device.id]} />)}
       </div>}
 
       {section === 'Media' && <>
-        <form className="panel" onSubmit={uploadFile}><h2>Bestand toevoegen</h2>
+        <form className="panel" onSubmit={uploadFile}><h2>Bestand toevoegen of vervangen</h2>
+          <label>Bestand in mediabibliotheek<select name="replaceId" value={replacement} onChange={event => setReplacement(event.target.value)}>
+            <option value="">Als nieuw bestand toevoegen</option>
+            {data.media.map(item => <option key={item.id} value={item.id}>Vervang {item.name}</option>)}
+          </select></label>
           <label>Afbeelding of video<input name="file" type="file" accept="image/jpeg,image/png,image/webp,video/mp4,video/webm" required /></label>
-          <p className="muted">JPG, PNG, WebP, MP4 of WebM · maximaal 64 MB</p><button disabled={busy}>{busy ? 'Uploaden…' : 'Uploaden'}</button>
+          <p className="muted">JPG, PNG, WebP, MP4 of WebM · maximaal 64 MB</p>
+          <button disabled={busy}>{busy ? 'Uploaden…' : replacement ? 'Vervangen in alle playlists' : 'Uploaden'}</button>
         </form>
         <div className="media-grid">{data.media.map(item => <article className="media-card" key={item.id}>
           {item.type.startsWith('image/') ? <img src={'/api/upload?id=' + item.id} alt="" loading="lazy" /> : <div className="video-preview" aria-hidden="true">▷</div>}
@@ -238,13 +256,17 @@ function MobilePicker({ label, items, value, onSelect }) {
   </label>;
 }
 
+function currentItem(device, status) {
+  if (!status || Date.now() - status.time >= 125000 || status.version !== device.release?.version) return undefined;
+  return device.release.items[status.itemIndex];
+}
+
 function ScreenPreview({ device, status }) {
   const online = status && Date.now() - status.time < 125000;
   const release = device.release;
-  const reported = online && status.version === release?.version && Number.isInteger(status.itemIndex)
-    ? release?.items[status.itemIndex] : undefined;
+  const reported = currentItem(device, status);
   const item = reported || release?.items[0];
-  const source = item && '/api/upload?id=' + item.id;
+  const source = item && '/api/upload?id=' + item.id + (item.revision ? '&revision=' + item.revision : '');
 
   return <article className="preview-card">
     <div className="preview-header">
